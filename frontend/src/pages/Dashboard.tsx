@@ -10,6 +10,7 @@ import mqtt from "mqtt";
 import Ticket from "../components/Ticket";
 import { formatDate } from "../utils/dateUtils";
 import dashboardHero from "../assets/dashboard_hero.png";
+import { useToast } from "../components/ui/toast-1";
 
 const API_URL  = import.meta.env.VITE_API_URL;
 const MQTT_URL = "wss://broker.emqx.io:8084/mqtt";
@@ -46,6 +47,7 @@ const Dashboard = () => {
   const { getToken }  = useAuth();
   const { user }      = useUser();
   const navigate      = useNavigate();
+  const { showToast } = useToast();
 
   const [bookings,       setBookings]       = useState<any[]>([]);
   const [loading,        setLoading]        = useState(true);
@@ -96,14 +98,16 @@ const Dashboard = () => {
       const res   = await fetch(`${API_URL}/my_bookings`, {
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setBookings(data.bookings ?? []);
     } catch (e) {
       console.error(e);
+      showToast("Couldn't load your bookings. Check your connection and refresh.", "error");
     } finally {
       setLoading(false);
     }
-  }, [getToken]);
+  }, [getToken, showToast]);
 
   useEffect(() => { if (user) fetchBookings(); }, [user, fetchBookings]);
 
@@ -350,36 +354,28 @@ const Dashboard = () => {
                   <motion.div key={b._id} layout variants={cardVariants} exit={{ opacity: 0, scale: 0.98 }} className={`ticket-card ${(b.status === "CANCELLED" || b.status === "CANCELLED_SWAPPED") ? "cancelled" : "completed"}`}>
                     <div className="ticket-content">
                       <div className="ticket-header-row">
-                        <div className="ticket-badge" data-status={b.status === "CANCELLED_SWAPPED" ? "CANCELLED" : b.status}>
-                          {b.status === "CANCELLED_SWAPPED" ? "CANCELLED" : (b.status || 'RES')}
+                        <div className="ticket-badge" data-status={b.status === "CANCELLED_SWAPPED" ? "CANCELLED" : b.status} title={b.status === "CANCELLED_SWAPPED" ? "CANCELLED" : b.status}>
+                          {b.status?.startsWith("CANCELLED") ? "CAN" : (b.status || 'RES')}
                         </div>
                         <div className="ticket-pnr">PNR: <strong>{b.pnr}</strong></div>
                       </div>
                       
-                      <div className="ticket-labels-row">
-                        <div className="ticket-label">Train No.</div>
-                        <div className="ticket-label right">Journey Date</div>
-                      </div>
-                      
-                      <div className="ticket-values-row">
-                        <div className="ticket-val train-name">{b.train_number} ({b.train_name})</div>
-                        <div className="ticket-val date-val right">{b.travel_date ? formatDate(b.travel_date) : ''}</div>
-                      </div>
-                      
-                      <div className="ticket-route-row-dash">
-                        <div className="stn-dash">{b.from_stn}</div>
-                        <div className="route-dash-line">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
-                            <div style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--primary)', flexShrink: 0, boxShadow: '0 0 0 3px var(--primary-glow)' }} />
-                            <div style={{ flex: 1, height: 2, background: 'linear-gradient(to right, var(--primary), #e2e8f0, var(--primary))', borderRadius: 2, position: 'relative' }}>
-                              <span style={{ position: 'absolute', top: '-18px', left: '50%', transform: 'translateX(-50%)', fontSize: 10, fontWeight: 700, color: 'var(--primary)', background: 'var(--primary-light)', padding: '2px 8px', borderRadius: 20, whiteSpace: 'nowrap', border: '1px solid rgba(30,111,43,0.15)' }}>
-                                {getDuration(b.departure, b.arrival, b.duration_h, b.duration_m)}
-                              </span>
-                            </div>
-                            <div style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--primary)', flexShrink: 0, boxShadow: '0 0 0 3px var(--primary-glow)' }} />
-                          </div>
+                      <div className="tk-train">
+                        <div>
+                          <span className="tk-label">Train</span>
+                          <b>{b.train_number} · {b.train_name}</b>
                         </div>
-                        <div className="stn-dash right">{b.to_stn}</div>
+                        <div className="tk-right">
+                          <span className="tk-label">Journey</span>
+                          <b>{b.travel_date ? formatDate(b.travel_date) : '—'}</b>
+                          {b.class_type && <small>{b.class_type}</small>}
+                        </div>
+                      </div>
+
+                      <div className="tk-route">
+                        <div className="tk-stop"><b>{b.departure?.slice(0, 5) || '--:--'}</b><span>{b.from_stn}</span></div>
+                        <div className="tk-line"><span>{getDuration(b.departure, b.arrival, b.duration_h, b.duration_m)}</span></div>
+                        <div className="tk-stop tk-right"><b>{b.arrival?.slice(0, 5) || '--:--'}</b><span>{b.to_stn}</span></div>
                       </div>
                     </div>
                     
@@ -435,6 +431,7 @@ const Dashboard = () => {
                 classType={selectedBooking.class_type}
                 status={selectedBooking.status}
                 passengers={selectedBooking.passengers || []}
+                duration={getDuration(selectedBooking.departure, selectedBooking.arrival, selectedBooking.duration_h, selectedBooking.duration_m)}
               />
               <button type="button" className="btn btn-primary" style={{ width: '100%', marginTop: 16 }} onClick={() => setSelectedBooking(null)}>Close</button>
             </motion.div>

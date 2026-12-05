@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { FaGithub, FaLinkedin, FaMapMarkerAlt, FaPhoneAlt, FaEnvelope } from "react-icons/fa";
 import { X } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -65,6 +65,20 @@ const policies = {
 const Footer = () => {
   const currentYear = new Date().getFullYear();
   const [activePolicy, setActivePolicy] = useState<keyof typeof policies | null>(null);
+  const { pathname } = useLocation();
+
+  // Settings pages get a one-line footer; the full footer is for browsing pages.
+  if (pathname.startsWith("/account")) {
+    return (
+      <footer className="slim-footer">
+        <span>© {currentYear} Railyn</span>
+        <nav>
+          <Link to="/about">About</Link>
+          <Link to="/contact">Contact</Link>
+        </nav>
+      </footer>
+    );
+  }
 
   return (
     <>
@@ -142,8 +156,8 @@ const Footer = () => {
                   <FaPhoneAlt />
                 </div>
                 <span style={{ fontSize: "14px", lineHeight: "1.6", opacity: 0.85 }}>
-                  Customer Care: 139<br />
-                  Support: +91 11-4040-0139
+                  <span style={{ whiteSpace: "nowrap" }}>Customer Care: 139</span><br />
+                  <span style={{ whiteSpace: "nowrap" }}>Support: +91 11-4040-0139</span>
                 </span>
               </div>
               <div className="footer-contact-item" style={{ display: "flex", alignItems: "flex-start", gap: "16px" }}>
@@ -152,7 +166,7 @@ const Footer = () => {
                 </div>
                 <span style={{ fontSize: "14px", lineHeight: "1.6", opacity: 0.85 }}>
                   <a href="mailto:haldar.saumili843@gmail.com" style={{ color: "inherit", textDecoration: "none", transition: "color 0.2s" }} onMouseOver={(e) => e.currentTarget.style.color = "var(--accent)"} onMouseOut={(e) => e.currentTarget.style.color = "inherit"}>
-                    haldar.saumili843@gmail.com
+                    haldar.saumili843<wbr />@gmail.com
                   </a>
                 </span>
               </div>

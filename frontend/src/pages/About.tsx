@@ -98,7 +98,7 @@ const About = () => {
             </div>
             <h3>Safety</h3>
             <p>
-              Fail-safe seat booking integrity to prevent overlapping reservations even under peak concurrent loads.
+              Seat counts change under a single lock, so the same berth is never sold twice, even when bookings arrive at once.
             </p>
           </motion.div>
 
@@ -109,7 +109,7 @@ const About = () => {
             </div>
             <h3>Security</h3>
             <p>
-              End-to-end data encryption and protected API gateways to ensure complete user privacy.
+              Clerk sign-in, a verified token on every API call, and Razorpay payments checked by signature before a ticket is issued.
             </p>
           </motion.div>
 
@@ -120,7 +120,7 @@ const About = () => {
             </div>
             <h3>Punctuality</h3>
             <p>
-              Precision trip telemetry providing live route updates and accurate schedule changes.
+              Delays and waitlist upgrades reach you instantly as live alerts.
             </p>
           </motion.div>
         </motion.div>
@@ -143,14 +143,14 @@ const About = () => {
               </h2>
             </div>
             <p style={{ color: "var(--text-muted)", fontSize: "15px", lineHeight: 1.6 }}>
-              Our modern distributed architecture eliminates typical bottlenecks during high-demand booking hours.
+              Each layer does one job, so search stays fast and bookings stay correct when demand spikes.
             </p>
 
             <div className="showcase-item">
               <span className="showcase-num">01</span>
               <div className="showcase-details">
                 <h4>Tatkal Simulation</h4>
-                <p>Simulates high-concurrency ticket reservations without database lock issues.</p>
+                <p>Seat inventory lives in shared memory with a write-ahead log, so rush-hour bookings stay fast and consistent.</p>
               </div>
             </div>
 
@@ -158,15 +158,15 @@ const About = () => {
               <span className="showcase-num">02</span>
               <div className="showcase-details">
                 <h4>Vacancy Matrix</h4>
-                <p>Visual, real-time coach structures for instant seat mapping and selections.</p>
+                <p>Coach-wise vacancy charts for any train and date.</p>
               </div>
             </div>
 
             <div className="showcase-item">
               <span className="showcase-num">03</span>
               <div className="showcase-details">
-                <h4>Self-Healing Engine</h4>
-                <p>Monitors route telemetry and dynamically adjusts active train listings.</p>
+                <h4>Delay Rebooking</h4>
+                <p>When a train runs late, Railyn finds another train with free seats and offers a one-tap swap.</p>
               </div>
             </div>
           </motion.div>
@@ -178,15 +178,18 @@ const About = () => {
             transition={{ type: "spring", stiffness: 80 }}
             className="showcase-visual"
           >
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px', zIndex: 10 }}>
-              <div style={{ width: '80px', height: '80px', borderRadius: '50%', background: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: "var(--heading)", fontWeight: 900, fontSize: "28px", color: "var(--primary)" }}>
-                R
+            {/* The real request path, as wired in backend/app.py. */}
+            <div className="stack-diagram" aria-label="Railyn architecture">
+              <div className="stack-node"><b>React · Vite</b><small>Web client</small></div>
+              <span className="stack-arrow">HTTPS · Clerk JWT</span>
+              <div className="stack-node stack-core"><b>FastAPI</b><small>Booking &amp; search API</small></div>
+              <span className="stack-arrow">reads / writes</span>
+              <div className="stack-row">
+                <div className="stack-node"><b>Shared memory</b><small>Seat counts + WAL</small></div>
+                <div className="stack-node"><b>Redis</b><small>Search cache</small></div>
+                <div className="stack-node"><b>MongoDB</b><small>Trains &amp; bookings</small></div>
               </div>
-              <span style={{ fontFamily: 'var(--heading)', fontWeight: '800', fontSize: '18px', color: 'var(--primary)' }}>Distributed Core</span>
-              <div style={{ display: 'flex', gap: '12px' }}>
-                <span style={{ padding: '6px 12px', background: '#ffffff', borderRadius: '20px', fontSize: '11px', fontWeight: '700', border: '1px solid rgba(0,0,0,0.05)' }}>Redis Cache</span>
-                <span style={{ padding: '6px 12px', background: '#ffffff', borderRadius: '20px', fontSize: '11px', fontWeight: '700', border: '1px solid rgba(0,0,0,0.05)' }}>WAL Ledger</span>
-              </div>
+              <div className="stack-node stack-mqtt"><b>MQTT</b><small>Live alerts pushed back to the client</small></div>
             </div>
           </motion.div>
         </div>
@@ -202,20 +205,20 @@ const About = () => {
           className="stats-container"
         >
           <div className="stat-box">
-            <div className="stat-val">10M+</div>
-            <div className="stat-lbl">Bookings</div>
+            <div className="stat-val">5,200+</div>
+            <div className="stat-lbl">Trains</div>
           </div>
           <div className="stat-box">
-            <div className="stat-val">&lt; 2ms</div>
-            <div className="stat-lbl">Latency</div>
+            <div className="stat-val">8,900+</div>
+            <div className="stat-lbl">Stations</div>
           </div>
           <div className="stat-box">
-            <div className="stat-val">99.99%</div>
-            <div className="stat-lbl">Uptime</div>
+            <div className="stat-val">417K</div>
+            <div className="stat-lbl">Schedule stops</div>
           </div>
           <div className="stat-box">
-            <div className="stat-val">250+</div>
-            <div className="stat-lbl">Active Trains</div>
+            <div className="stat-val">5</div>
+            <div className="stat-lbl">Travel classes</div>
           </div>
         </motion.div>
       </section>

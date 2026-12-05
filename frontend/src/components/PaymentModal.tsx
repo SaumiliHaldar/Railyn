@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useToast } from './ui/toast-1';
+import logo from '../assets/logo-pay.png?inline'; // data URL: Razorpay's https frame can't load http://localhost images
 import { ShieldCheck, Calendar, Users, Train, ArrowRight, Lock, ArrowLeft } from 'lucide-react';
 
 interface PaymentModalProps {
@@ -58,8 +59,9 @@ const PaymentModal: React.FC<PaymentModalProps> = ({
         key: razorpayKeyId,
         amount: orderData.amount,
         currency: orderData.currency,
-        name: "Railyn Payments",
-        description: `Booking for ${selectedTrain.train_name}`,
+        name: "Railyn",
+        description: `${selectedTrain.train_number} · ${fromStn.split(' - ')[0]} → ${toStn.split(' - ')[0]} · ${selectedClass}`,
+        image: logo,
         order_id: orderData.id,
         handler: async (response: any) => {
           // Step 3: Unified Secure Transaction Flow
@@ -68,8 +70,7 @@ const PaymentModal: React.FC<PaymentModalProps> = ({
               response.razorpay_order_id,
               response.razorpay_payment_id,
               response.razorpay_signature
-            );
-            showToast("Payment verified and booking confirmed successfully!", "success");
+            ); // Trains shows the success toast
           } catch (err: any) {
             showToast(err.message || "Failed to finalize booking!", "error");
           }
@@ -78,7 +79,7 @@ const PaymentModal: React.FC<PaymentModalProps> = ({
           name: user.fullName,
           email: user.primaryEmailAddress?.emailAddress,
         },
-        theme: { color: "#1E6F2B" },
+        theme: { color: "#1E6F2B", backdrop_color: "rgba(15, 23, 42, 0.6)" },
         modal: { ondismiss: () => setIsProcessing(false) }
       };
 
@@ -119,8 +120,6 @@ const PaymentModal: React.FC<PaymentModalProps> = ({
             gender: p.gender
           })),
           user_name: user.fullName,
-          user_email: user.primaryEmailAddress?.emailAddress,
-          total_fare: totalFare,
           razorpay_order_id: orderId,
           razorpay_payment_id: paymentId,
           razorpay_signature: signature
@@ -228,7 +227,7 @@ const PaymentModal: React.FC<PaymentModalProps> = ({
         position: 'relative'
       }}>
         {/* Ticket Header (Train info) */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '12px', borderBottom: '1px solid #e2e8f0', marginBottom: '12px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '12px', borderBottom: '1px solid #e2e8f0', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Train size={16} color="var(--primary)" />
             <div>
@@ -247,12 +246,12 @@ const PaymentModal: React.FC<PaymentModalProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
           <div>
             <div style={{ fontSize: '15px', fontWeight: 800 }}>{fromStn.split(' - ')[0]}</div>
-            <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{selectedTrain?.departure}</div>
+            <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{selectedTrain?.departure?.slice(0, 5)}</div>
           </div>
           <ArrowRight size={16} color="var(--text-muted)" />
           <div style={{ textAlign: 'right' }}>
             <div style={{ fontSize: '15px', fontWeight: 800 }}>{toStn.split(' - ')[0]}</div>
-            <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{selectedTrain?.arrival}</div>
+            <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{selectedTrain?.arrival?.slice(0, 5)}</div>
           </div>
         </div>
 

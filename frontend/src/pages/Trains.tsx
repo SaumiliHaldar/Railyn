@@ -432,7 +432,7 @@ const Trains = () => {
   const handleBookingSuccess = (data: any) => {
     setBookingSuccess(data.booking);
     setShowPaymentModal(false);
-    showToast("Booking Confirmed! Redirecting to dashboard...", "success");
+    showToast("Payment verified and booking confirmed successfully!", "success");
 
     if (data.booking?.status === "CNF" && selectedTrain && selectedClass) {
       const numPax = passengers.length;
@@ -962,9 +962,9 @@ const Trains = () => {
                       </div>
                     );
                   })}
-                  <button onClick={() => setPassengers([...passengers, { name: "", age: "", gender: "Male", isCustom: true }])} style={{ background: "transparent", border: "1px dashed #bdbdbd", color: ctTextDark, width: "100%", padding: "12px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, cursor: "pointer", display: "flex", justifyContent: "center", alignItems: "center", gap: "8px" }}>
+                  {passengers.length < 6 && /* server allows 1–6 per booking */ <button onClick={() => setPassengers([...passengers, { name: "", age: "", gender: "Male", isCustom: true }])} style={{ background: "transparent", border: "1px dashed #bdbdbd", color: ctTextDark, width: "100%", padding: "12px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, cursor: "pointer", display: "flex", justifyContent: "center", alignItems: "center", gap: "8px" }}>
                     <UserPlus size={16} /> Add Another Passenger
-                  </button>
+                  </button>}
                 </div>
                 
                 <div style={{ display: "flex", alignItems: "center", gap: "8px", background: "var(--primary-light)", padding: "12px", borderRadius: "4px", marginTop: "24px" }}>
@@ -1013,9 +1013,9 @@ const Trains = () => {
 
         {/* E-Ticket Display */}
         {bookingSuccess && selectedTrain && selectedClass && (
-          <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.85)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: "20px" }}>
-            <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ background: "transparent", maxWidth: "520px", width: "100%", display: "flex", flexDirection: "column", alignItems: "center" }}>
-              <ETicket 
+          <div className="modal-overlay" role="presentation">
+            <motion.div className="booking-modal" style={{ background: 'transparent', boxShadow: 'none', padding: 0 }} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}>
+              <ETicket
                 pnr={bookingSuccess.pnr}
                 trainName={selectedTrain.train_name}
                 trainNumber={selectedTrain.train_number}
@@ -1027,34 +1027,10 @@ const Trains = () => {
                 classType={selectedClass}
                 passengers={bookingSuccess.passengers}
                 status={bookingSuccess.status}
+                duration={formatDuration(selectedTrain.duration_h, selectedTrain.duration_m)}
               />
-              <div style={{ display: "flex", justifyContent: "center", marginTop: "20px", width: "100%" }}>
-                <button 
-                  onClick={() => { 
-                    setSelectedTrain(null); 
-                    setSelectedClass(null); 
-                    setBookingSuccess(null); 
-                  }} 
-                  style={{ 
-                    width: "100%",
-                    background: "var(--primary)", 
-                    color: "white", 
-                    border: "none", 
-                    padding: "14px 0", 
-                    borderRadius: "12px", 
-                    fontSize: "16px", 
-                    fontWeight: 700, 
-                    cursor: "pointer",
-                    boxShadow: "0 4px 15px rgba(30, 111, 43, 0.25)",
-                    transition: "all 0.2s",
-                    fontFamily: "var(--heading)"
-                  }}
-                  onMouseOver={e => { e.currentTarget.style.background = "var(--secondary)"; e.currentTarget.style.transform = "translateY(-1px)"; }}
-                  onMouseOut={e => { e.currentTarget.style.background = "var(--primary)"; e.currentTarget.style.transform = "none"; }}
-                >
-                  Done
-                </button>
-              </div>
+              <button type="button" className="btn btn-primary" style={{ width: '100%', marginTop: 16 }}
+                onClick={() => { setSelectedTrain(null); setSelectedClass(null); setBookingSuccess(null); }}>Done</button>
             </motion.div>
           </div>
         )}

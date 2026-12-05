@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Train } from 'lucide-react';
+import { useAuth } from '@clerk/clerk-react';
 import { formatDate } from '../utils/dateUtils';
 
 const API_URL = import.meta.env.VITE_API_URL;
@@ -24,6 +24,7 @@ interface TicketProps {
   classType: string;
   passengers: PassengerInfo[];
   status: string;
+  duration?: string;
 }
 
 const Ticket: React.FC<TicketProps> = ({
@@ -37,31 +38,23 @@ const Ticket: React.FC<TicketProps> = ({
   date,
   classType,
   passengers = [],
-  status
+  status,
+  duration
 }) => {
   const [qrData, setQrData] = useState<string | null>(null);
   const primaryPax = passengers[0] || { name: 'N/A', age: 'N/A' };
 
+  const { getToken } = useAuth();
+
+  // Server builds + signs the QR from the stored booking; we only say which PNR.
   useEffect(() => {
     if (!pnr) return;
-
-    // Use primary passenger and count for QR
-    const params = new URLSearchParams({
-      name:       primaryPax.name,
-      age:        String(primaryPax.age),
-      pax_count:  String(passengers.length),
-      train_no:   trainNumber,
-      from_stn:   fromStn,
-      to_stn:     toStn,
-      date:       date,
-      class_type: classType,
-    });
-
-    fetch(`${API_URL}/qr/${pnr}?${params.toString()}`)
-      .then(res => res.json())
+    getToken()
+      .then(token => fetch(`${API_URL}/qr/${pnr}`, { headers: { Authorization: `Bearer ${token}` } }))
+      .then(res => (res.ok ? res.json() : Promise.reject(res.status)))
       .then(data => setQrData(data.qr_data))
       .catch(() => setQrData(null));
-  }, [pnr, primaryPax.name, primaryPax.age, passengers.length, trainNumber, fromStn, toStn, date, classType]);
+  }, [pnr, getToken]);
 
   return (
     <div className="physical-ticket">
@@ -80,78 +73,32 @@ const Ticket: React.FC<TicketProps> = ({
               </span>
             </div>
           </div>
-          <div className="status-badge" data-status={status === "CANCELLED_SWAPPED" ? "CANCELLED" : status} style={{ margin: 0, flexShrink: 0 }}>
-            {status === "CANCELLED_SWAPPED" ? "CANCELLED" : (status || 'PENDING')}
+          <div className="status-badge" data-status={status === "CANCELLED_SWAPPED" ? "CANCELLED" : status} title={status === "CANCELLED_SWAPPED" ? "CANCELLED" : status} style={{ margin: 0, flexShrink: 0 }}>
+            {status?.startsWith("CANCELLED") ? "CAN" : (status || 'PENDING')}
           </div>
         </div>
         
-        <div className="ticket-route-row" style={{ marginTop: '20px' }}>
-          <div className="time">{departureTime || '--:--'}</div>
-          <div className="duration">{date ? formatDate(date) : 'TBD'}</div>
-          <div className="time">{arrivalTime || '--:--'}</div>
+        <div className="tk-train" style={{ marginTop: 20 }}>
+          <div><span className="tk-label">Journey</span><b>{date ? formatDate(date) : 'TBD'}</b></div>
+          <div className="tk-right"><span className="tk-label">Class</span><b>{classType || '—'}</b></div>
         </div>
- 
-        <div className="ticket-visual-path">
-          <div className="dot"></div>
-          <div className="path-line"><div className="train-icon-box"><Train size={13} /></div></div>
-          <div className="dot"></div>
-        </div>
- 
-        <div className="ticket-stn-row">
-          <div className="stn-name">
-            <div className="stn-city">{fromStn || '---'}</div>
-            <div className="stn-full">Source</div>
-          </div>
-          <div className="stn-name" style={{ textAlign: 'right' }}>
-            <div className="stn-city">{toStn || '---'}</div>
-            <div className="stn-full">Destination</div>
-          </div>
+
+        <div className="tk-route">
+          <div className="tk-stop"><b>{departureTime?.slice(0, 5) || '--:--'}</b><span>{fromStn || '---'}</span></div>
+          <div className="tk-line">{duration && <span>{duration}</span>}</div>
+          <div className="tk-stop tk-right"><b>{arrivalTime?.slice(0, 5) || '--:--'}</b><span>{toStn || '---'}</span></div>
         </div>
       </div>
  
-      <div className="ticket-divider">
-        <div className="dotted-line"></div>
-      </div>
+      <div className="ticket-divider" />
  
       <div className="ticket-footer-details">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '20px' }}>
-          <div style={{ flex: 1 }}>
-            <div className="booking-ref-box">
-              <span className="label">Booking Reference (PNR)</span>
-              <div className="ref-num">{pnr}</div>
-            </div>
- 
-            <span className="label" style={{ marginBottom: '8px' }}>Passengers & Seats</span>
-            <div className="pax-seats-list" style={{ maxHeight: '120px', overflowY: 'auto' }}>
-              {passengers.map((p, idx) => {
-                const isCancelled = p.status === 'CAN';
-                return (
-                  <div key={idx} style={{ 
-                    display: 'flex', 
-                    justifyContent: 'space-between', 
-                    padding: '6px 0', 
-                    borderBottom: '1px solid #eee',
-                    opacity: isCancelled ? 0.45 : 1
-                  }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span style={{ fontSize: '13px', fontWeight: 600 }}>
-                        {p.name}
-                        {p.age ? <small style={{ opacity: 0.5 }}> ({p.age})</small> : null}
-                      </span>
-                      {isCancelled && <span style={{ fontSize: '12px', background: '#FF4D4D', color: 'white', padding: '1px 4px', borderRadius: '4px', fontWeight: 900 }}>CAN</span>}
-                    </div>
-                    <span style={{ 
-                      fontSize: '13px', 
-                      fontWeight: 800, 
-                      color: isCancelled ? '#888' : '#1E6F2B',
-                      textDecoration: isCancelled ? 'line-through' : 'none'
-                    }}>{p.coach}-{p.seat}</span>
-                  </div>
-                );
-              })}
-            </div>
+        <div className="tk-ref">
+          <div>
+            <span className="tk-label">PNR</span>
+            <div className="tk-pnr">{pnr}</div>
+            <span className="tk-label">{passengers.length} passenger{passengers.length === 1 ? '' : 's'}</span>
           </div>
-
           <div className="qr-panel">
             {qrData ? (
               <img src={qrData} alt={`QR Code for PNR ${pnr}`} className="qr-img" />
@@ -161,6 +108,18 @@ const Ticket: React.FC<TicketProps> = ({
             <div className="qr-label">Scan to Verify</div>
           </div>
         </div>
+
+        <ul className="tk-pax">
+          {passengers.map((p, idx) => (
+            <li key={idx} className={p.status === 'CAN' ? 'can' : undefined}>
+              <span className="tk-pax-name">
+                {p.name}{p.age ? <small> {p.age}</small> : null}
+                {p.status === 'CAN' && <em>CAN</em>}
+              </span>
+              <b>{p.coach}-{p.seat}</b>
+            </li>
+          ))}
+        </ul>
       </div>
     </div>
   );
