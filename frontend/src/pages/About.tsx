@@ -189,7 +189,7 @@ const About = () => {
                 <div className="stack-node"><b>Redis</b><small>Search cache</small></div>
                 <div className="stack-node"><b>MongoDB</b><small>Trains &amp; bookings</small></div>
               </div>
-              <div className="stack-node stack-mqtt"><b>MQTT</b><small>Live alerts pushed back to the client</small></div>
+              <div className="stack-node stack-mqtt"><b>Live alerts</b><small>Signed-in SSE stream back to the client</small></div>
             </div>
           </motion.div>
         </div>

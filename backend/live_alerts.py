@@ -1,27 +1,32 @@
-import os
-import json
-import paho.mqtt.client as mqtt
-from dotenv import load_dotenv
+"""Live alerts: per-user in-memory queues, streamed by app.py's authenticated /events (SSE).
+
+ponytail: in-process only, so it needs a single uvicorn worker; switch to Redis pub/sub to scale out.
+"""
+import asyncio
+from collections import defaultdict
+
 import shared_mem
 from mailer import trigger_email
 
-load_dotenv()
+_subscribers: dict[str, set[asyncio.Queue]] = defaultdict(set)  # user_id -> one queue per open tab
 
-MQTT_BROKER = "broker.emqx.io"
-MQTT_PORT = 1883
-print("Connecting to MQTT Broker...")
-mqtt_client = mqtt.Client()
-try:
-    mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
-    mqtt_client.loop_start()
-    print("Connected to MQTT!")
-except Exception as e:
-    print("MQTT Connection Failed:", e)
 
-def push_notification(user_id, topic_suffix, payload):
-    topic = f"railyn/user/{user_id}/{topic_suffix}"
-    mqtt_client.publish(topic, json.dumps(payload))
-    print(f"MQTT Publish -> {topic}: {payload}")
+def subscribe(user_id: str) -> asyncio.Queue:
+    q = asyncio.Queue(maxsize=100)
+    _subscribers[user_id].add(q)
+    return q
+
+
+def unsubscribe(user_id: str, q: asyncio.Queue):
+    _subscribers[user_id].discard(q)
+    if not _subscribers[user_id]:
+        del _subscribers[user_id]
+
+
+def push_notification(user_id, kind, payload):
+    for q in _subscribers.get(user_id, ()):
+        if not q.full():  # a stuck tab must not block alerts for everyone else
+            q.put_nowait({"kind": kind, **payload})
 
 async def handle_waitlist_upgrade(db, train_number, class_type):
     """Zero-Babysitting Waitlist Engine"""
@@ -52,7 +57,7 @@ async def handle_waitlist_upgrade(db, train_number, class_type):
             {"$inc": {"wl_position": -1}}
         )
         
-        # Fire MQTT Notification
+        # Live alert
         push_notification(wl_booking["user_id"], "notify", {
             "title": "Ticket Confirmed! 🎉",
             "message": f"Your waitlisted ticket for Train {train_number} ({class_type}) has automatically been upgraded to CONFIRMED!"
@@ -113,7 +118,7 @@ async def handle_delay(db, delay_event):
             if available is not None and available >= num_passengers:
                 print(f"Proposing swap from {train_number} to {new_train_number} for user {booking['user_id']}")
                 
-                # 3. Fire Actionable MQTT Prompt
+                # 3. Actionable live alert
                 push_notification(booking["user_id"], "action", {
                     "title": "Train Delayed ⚠️",
                     "message": f"Train {train_number} is delayed by {delay_hours} hours. Seats are available on {new_train_number}.",

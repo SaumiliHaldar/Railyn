@@ -1,6 +1,6 @@
 # Railyn
 
-This repository contains the source code for Railyn, a production-grade digital railway booking engine. Integrated with a modern web dashboard, Railyn delivers seamless, IRCTC-style ticket bookings, dynamic pricing, race-free atomic seat allocation, real-time telemetry streaming via MQTT, and an automated delay-mitigation engine.
+This repository contains the source code for Railyn, a production-grade digital railway booking engine. Integrated with a modern web dashboard, Railyn delivers seamless, IRCTC-style ticket bookings, dynamic pricing, race-free atomic seat allocation, authenticated real-time alerts via Server-Sent Events, and an automated delay-mitigation engine.
 
 ## Table of Contents
 
@@ -26,7 +26,7 @@ Railyn is a full-stack, high-concurrency train booking and scheduling platform b
 - **Background Email Pipeline**: Handles booking confirmations, cancellations, and waitlist upgrades asynchronously using FastAPI's BackgroundTasks, including QR code generation and PDF ticket delivery via Google Apps Script.
 - **Dynamic Pricing Engine**: Multi-tiered pricing calculations utilizing travel distance, class multipliers (General, Sleeper, 3AC, 2AC, 1AC), and age concessions.
 - **Secure Razorpay Checkout**: Fully integrated payment flow verifying Razorpay order signatures, payment capture status, and calculated totals server-side in Python to prevent tampering.
-- **Real-Time Telemetry & Alerts**: Instant server-to-client event pushing powered by EMQX MQTT Brokers, enabling live notifications and immediate action prompts for passengers.
+- **Real-Time Telemetry & Alerts**: Server-Sent Events from FastAPI, scoped to the signed-in user, enabling live notifications and immediate action prompts for passengers.
 - **Proactive Delay Mitigation**: A background routing subsystem that monitors train schedules and automatically surfaces seat-swap options on faster alternative trains for affected passengers.
 - **Automated Communication Hub**: Serverless email integration utilizing Google Apps Script nodes to dispatch professional IRCTC-themed booking receipts, cancellation tickets, seat-upgrade notices, and dynamic QR-coded Electronic Reservation Slips (ERS) as PDFs.
 - **Secure Authentication**: Integrates Clerk identity management for JWT-verified session handling with automated local-development bypasses.
@@ -39,7 +39,7 @@ Railyn is a full-stack, high-concurrency train booking and scheduling platform b
 - **Vite & Tailwind CSS v4**: Ultra-fast build toolchain and a highly stylized, utility-first modern visual design.
 - **MongoDB**: NoSQL document store with programmatically configured indexes on startup for optimized schedule joins, train lookups, and PNR queries.
 - **Shared Memory Buffer**: Specialized process-isolated memory buffer for race-free, concurrent inventory management.
-- **Paho MQTT & EMQX**: Fast, lightweight publish/subscribe messaging infrastructure for real-time telemetry streaming.
+- **Server-Sent Events**: Per-user live alert stream over the same Clerk-authenticated API; no third-party broker.
 - **Google Apps Script**: Serverless proxy endpoint for reliable email delivery and PDF generation.
 - **Clerk**: Comprehensive user identity management and secure session validation.
 - **Framer Motion**: Smooth micro-animations and transition states in the web portal.
@@ -121,7 +121,7 @@ Railyn is a full-stack, high-concurrency train booking and scheduling platform b
 - **Zero-Overhead Email Dispatch**: Email notifications (booking confirmations, cancellations, waitlist upgrades, train swaps) are dispatched using FastAPI's native `BackgroundTasks`. Emails fire immediately after the API response is returned — no separate worker process, no message broker queue, no operational overhead.
 
 ### Delay Routing Engine
-- **Intelligent Disruption Handling**: Continuously tracks delays and cancellations via the MQTT engine. If a disruption occurs, the backend automatically locates optimal alternatives, verifies seat inventory, and streams dynamic swap prompts directly to affected users — no manual triage required.
+- **Intelligent Disruption Handling**: Continuously tracks delays and cancellations via the live-alerts engine. If a disruption occurs, the backend automatically locates optimal alternatives, verifies seat inventory, and streams dynamic swap prompts directly to affected users — no manual triage required.
 
 ### Google Apps Script Node
 - **Serverless PDF Ticket Generator**: Renders professional HTML templates into stylized PDFs containing travel details, passenger rosters, dynamic QR codes, and delivers them directly via Gmail.

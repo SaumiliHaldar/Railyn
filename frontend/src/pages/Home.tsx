@@ -583,7 +583,7 @@ const Home = () => {
                   <div className="telemetry-metric-item">
                     <span className="metric-label">Active Train Routings</span>
                     <span className="metric-value">120 Trains</span>
-                    <span className="metric-desc">Continuous MQTT schedule synchronization</span>
+                    <span className="metric-desc">Live delay and waitlist alerts</span>
                   </div>
                   <div className="telemetry-metric-item">
                     <span className="metric-label">IPC Allocation Latency</span>
@@ -604,7 +604,7 @@ const Home = () => {
 
                 <div className="telemetry-info-box">
                   <Info size={14} className="info-icon" />
-                  <p>All metrics are simulated in real time using distributed system event loops (Motor MongoDB drivers + Celery background workers + EMQX brokers).</p>
+                  <p>Illustrative figures for this demo deployment.</p>
                 </div>
               </div>
               <div className="telemetry-modal-footer">

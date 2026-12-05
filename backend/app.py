@@ -12,6 +12,7 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
@@ -20,7 +21,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-import mqtt_engine, shared_mem, pricing, ticket_qr
+import live_alerts, shared_mem, pricing, ticket_qr
 import razorpay
 from mailer import trigger_email
 from bson.objectid import ObjectId
@@ -556,15 +557,28 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
         "created_at": datetime.now()
     }
     
-    try:
-        result = await db.bookings.insert_one(booking_record)
-    except DuplicateKeyError:
-        # Same payment submitted twice at once: the unique index stopped the 2nd ticket. Give its seats back.
+    async def release_seats():
         if success:
             remaining = shared_mem.update_seats(booking.train_number, booking.class_type, num_passengers)
             await db.trains.update_one({"number": booking.train_number}, {"$set": {f"seat_inventory.{booking.class_type}": remaining}})
             shared_mem.wal_log.info(f"WAL [ROLLBACK]: tx_id={tx_id}")
+
+    try:
+        result = await db.bookings.insert_one(booking_record)
+    except DuplicateKeyError:
+        # Same payment submitted twice at once: the unique index stopped the 2nd ticket. Give its seats back.
+        await release_seats()
         raise HTTPException(status_code=409, detail="Payment already used for another booking")
+
+    # The ticket exists, so now take the money. If capture fails, undo the ticket; the hold auto-refunds.
+    if payment["status"] == "authorized":
+        try:
+            await asyncio.to_thread(rzp_client.payment.capture, booking.razorpay_payment_id,
+                                    int(payment["amount"]), {"currency": payment.get("currency", "INR")})
+        except Exception:
+            await db.bookings.delete_one({"_id": result.inserted_id})
+            await release_seats()
+            raise HTTPException(status_code=502, detail="Payment could not be completed. You have not been charged; the amount on hold will be released automatically.")
     
     # Write WAL commit log if the seat reservation succeeded
     if success:
@@ -709,6 +723,24 @@ async def get_my_bookings(request: Request, user_token: dict = Depends(verify_to
         
     return {"bookings": bookings}
 
+@app.get("/events")
+async def live_events(request: Request, user_token: dict = Depends(verify_token)):
+    """Server-Sent Events: only the signed-in user's own alerts (waitlist upgrades, delay swaps)."""
+    user_id = user_token.get("sub")
+    q = live_alerts.subscribe(user_id)
+
+    async def stream():
+        try:
+            while not await request.is_disconnected():
+                try:
+                    yield f"data: {json.dumps(await asyncio.wait_for(q.get(), 15))}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"  # keeps proxies from closing an idle stream
+        finally:
+            live_alerts.unsubscribe(user_id, q)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
 # --- Payment Routes ---
 
 @app.post("/payment_order")
@@ -723,7 +755,9 @@ async def create_payment_order(request: Request, order_req: PaymentOrderRequest,
             "amount": order_req.amount * 100,
             "currency": order_req.currency,
             "receipt": f"receipt_{random.randint(1000, 9999)}",
-            "payment_capture": 1 # Auto-capture
+            # Manual capture: /book_tkt takes the money only after the ticket exists.
+            # Anything never captured (booking failed, tab closed) is auto-refunded by Razorpay.
+            "payment_capture": 0
         }
         order = rzp_client.order.create(data=data)
         return order
@@ -789,7 +823,7 @@ async def cancel_ticket(request: Request, cancel_req: CancelRequest, background_
         
         # 3. Trigger Autonomy Engine for each seat released
         for _ in range(num_cancelled_now):
-            background_tasks.add_task(mqtt_engine.handle_waitlist_upgrade, db, booking["train_number"], booking["class_type"])
+            background_tasks.add_task(live_alerts.handle_waitlist_upgrade, db, booking["train_number"], booking["class_type"])
             
     # Calculate refund and cancellation details
     original_fare = booking.get("total_fare", 0)
@@ -827,7 +861,7 @@ async def simulate_delay(request: Request, delay_req: DelayRequest, background_t
         "delay_hours": delay_req.delay_hours
     }
     # Directly trigger the Autonomy Engine to find reroutes via BackgroundTasks
-    background_tasks.add_task(mqtt_engine.handle_delay, db, delay_event)
+    background_tasks.add_task(live_alerts.handle_delay, db, delay_event)
     return {"message": f"Delay of {delay_req.delay_hours} hrs registered for train {delay_req.train_number}. Autonomy Engine taking over."}
 
 @app.post("/swap_tkt")

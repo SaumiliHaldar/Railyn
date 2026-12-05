@@ -127,6 +127,20 @@ const Trains = () => {
   const [showPassengerModal, setShowPassengerModal] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [bookingSuccess, setBookingSuccess] = useState<BookingData | null>(null);
+  const [filtersOpenAtStart] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
+  const filtersRef = useRef<HTMLDetailsElement>(null);
+
+  // Below laptop width the filters are a dropdown: close it on outside tap or Esc.
+  useEffect(() => {
+    const close = (e: Event) => {
+      const d = filtersRef.current;
+      if (!d?.open || window.matchMedia("(min-width: 1024px)").matches) return;
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !d.contains(e.target as Node)) d.open = false;
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => { document.removeEventListener("pointerdown", close); document.removeEventListener("keydown", close); };
+  }, []);
 
   // Custom Date Picker State
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -526,16 +540,18 @@ const Trains = () => {
         
         {/* Left Filters Sidebar — only shown when trains exist */}
         {trains.length > 0 && (
-        <aside className="static lg:sticky top-[100px] ct-filters" style={{ background: "white", padding: "20px", borderRadius: "8px", border: "1px solid #e0e0e0" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px", borderBottom: "1px solid #e0e0e0", paddingBottom: "12px" }}>
+        <aside className="relative lg:sticky lg:top-[100px] ct-filters" style={{ background: "white", padding: "16px 20px", borderRadius: "8px", border: "1px solid #e0e0e0" }}>
+          {/* Native disclosure: collapsed on phones so trains show first, open on laptops. */}
+          <details ref={filtersRef} open={filtersOpenAtStart}>
+          <summary className="list-none [&::-webkit-details-marker]:hidden" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}>
             <h3 style={{ fontSize: "16px", fontWeight: 700, color: ctTextDark, display: "flex", alignItems: "center", gap: "8px" }}>
               <Filter size={18} color={ctTextDark} /> Filters
             </h3>
-            <button style={{ border: "none", background: "none", color: "var(--primary)", fontSize: "12px", fontWeight: 600, cursor: "pointer" }} onClick={() => { setSelectedTrainTypes([]); setSelectedDepartTimes([]); setShowAvailableOnly(false); }}>
+            <button style={{ border: "none", background: "none", color: "var(--primary)", fontSize: "12px", fontWeight: 600, cursor: "pointer" }} onClick={e => { e.preventDefault(); setSelectedTrainTypes([]); setSelectedDepartTimes([]); setShowAvailableOnly(false); }}>
               RESET
             </button>
-          </div>
-
+          </summary>
+          <div className="ct-filters-body">
 
           <div style={{ marginBottom: "24px" }}>
             <h4 style={{ fontSize: "14px", fontWeight: 700, color: ctTextDark, marginBottom: "12px" }}>Departure Time</h4>
@@ -565,6 +581,8 @@ const Trains = () => {
               ))}
             </div>
           </div>
+          </div>
+          </details>
         </aside>
         )}
 
@@ -673,7 +691,7 @@ const Trains = () => {
 
           {/* Quick Filters — only shown when trains exist */}
           {trains.length > 0 && (
-          <div style={{ display: "flex", alignItems: "center", gap: "24px", background: "white", borderRadius: "8px", border: "1px solid #e0e0e0", padding: "16px", marginBottom: "24px", overflowX: "auto", scrollbarWidth: "none" }}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "12px 24px", background: "white", borderRadius: "8px", border: "1px solid #e0e0e0", padding: "16px", marginBottom: "24px" }}>
             <span style={{ fontSize: "14px", fontWeight: 700, color: ctTextDark, whiteSpace: "nowrap" }}>Quick Filters</span>
             
             <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", whiteSpace: "nowrap" }}>
@@ -735,12 +753,12 @@ const Trains = () => {
                   <div className="flex flex-col md:flex-row justify-between md:flex-wrap gap-4" style={{ padding: "16px 20px", borderBottom: "1px solid #f5f5f5" }}>
                     <div style={{ flex: "1 1 auto" }}>
                       <div className="flex items-center flex-wrap gap-3 mb-2">
-                        <h3 style={{ fontSize: "18px", fontWeight: 700, color: ctTextDark, margin: 0 }}>{train.train_name}</h3>
+                        <h3 style={{ fontSize: "clamp(16px, 4.2vw, 18px)", fontWeight: 700, color: ctTextDark, margin: 0 }}>{train.train_name}</h3>
                         <span style={{ fontSize: "14px", fontWeight: 600, color: ctTextMuted, background: ctGray, padding: "2px 8px", borderRadius: "4px" }}>{train.train_number}</span>
                       </div>
                       <div className="flex items-center justify-between md:justify-start gap-4 md:gap-6 mt-4 md:mt-0">
                         <div style={{ textAlign: "left" }}>
-                          <span style={{ fontSize: "18px", fontWeight: 700, color: ctTextDark, display: "block" }}>{train.departure}</span>
+                          <span style={{ fontSize: "18px", fontWeight: 700, color: ctTextDark, display: "block" }}>{train.departure?.slice(0, 5)}</span>
                           <span style={{ fontSize: "12px", color: ctTextMuted }}>{fromCode}</span>
                         </div>
                         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", minWidth: "100px" }}>
@@ -750,7 +768,7 @@ const Trains = () => {
                           </div>
                         </div>
                         <div style={{ textAlign: "right" }}>
-                          <span style={{ fontSize: "18px", fontWeight: 700, color: ctTextDark, display: "block" }}>{train.arrival}</span>
+                          <span style={{ fontSize: "18px", fontWeight: 700, color: ctTextDark, display: "block" }}>{train.arrival?.slice(0, 5)}</span>
                           <span style={{ fontSize: "12px", color: ctTextMuted }}>{toCode}</span>
                         </div>
                       </div>

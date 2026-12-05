@@ -36,13 +36,13 @@ export function NoticeAlert({ title, description, tone = "info", className, ...r
     <div
       role="alert"
       {...rest}
-      className={["flex w-full items-start gap-3 rounded-md border px-4! pt-2.5! pb-2!", tones[tone], className]
+      className={["flex w-full items-start gap-3 rounded-md border px-4 pt-2.5 pb-2", tones[tone], className]
         .filter(Boolean)
         .join(" ")}
     >
-      <Icon className="mt-0.5! size-4 shrink-0" />
+      <Icon className="mt-0.5 size-4 shrink-0" />
       <div className="min-w-0">
-        <h5 className="mb-1! font-medium leading-none tracking-tight">{title}</h5>
+        <h5 className="mb-1 font-medium leading-none tracking-tight">{title}</h5>
         {description ? <div className="text-sm [&_p]:leading-relaxed">{description}</div> : null}
       </div>
     </div>

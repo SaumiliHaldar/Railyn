@@ -3,17 +3,15 @@ import {
   AlertCircle, 
   CheckCircle2, RefreshCw, X, Search
 } from "lucide-react";
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useNavigate } from "react-router-dom";
-import mqtt from "mqtt";
 import Ticket from "../components/Ticket";
 import { formatDate } from "../utils/dateUtils";
 import dashboardHero from "../assets/dashboard_hero.png";
 import { useToast } from "../components/ui/toast-1";
 
 const API_URL  = import.meta.env.VITE_API_URL;
-const MQTT_URL = "wss://broker.emqx.io:8084/mqtt";
 
 const getDuration = (dep: string, arr: string, durationH?: number | null, durationM?: number | null) => {
   if (durationH != null && durationM != null) {
@@ -60,7 +58,6 @@ const Dashboard = () => {
   const [showConfirm,    setShowConfirm]    = useState<{ title: string, message: string, onConfirm: () => void } | null>(null);
   const [cancelTarget,   setCancelTarget]   = useState<any>(null);
   const [paxToCancel,    setPaxToCancel]    = useState<string[]>([]);
-  const mqttRef = useRef<any>(null);
   const now = useMemo(() => new Date(), []);
 
   const handleBookAgain = (b: any) => {
@@ -111,30 +108,36 @@ const Dashboard = () => {
 
   useEffect(() => { if (user) fetchBookings(); }, [user, fetchBookings]);
 
+  // Live alerts over our own authenticated SSE stream (/events). EventSource can't send the
+  // Bearer token, so read the stream with fetch. Reconnects 5s after a drop.
   useEffect(() => {
     if (!user) return;
-    const client = mqtt.connect(MQTT_URL);
-    mqttRef.current = client;
-
-    const handleConnect = () => {
-      client.subscribe(`railyn/user/${user.id}/#`);
+    const ctrl = new AbortController();
+    let retry: ReturnType<typeof setTimeout>;
+    const connect = async () => {
+      try {
+        const res = await fetch(`${API_URL}/events`, { headers: { Authorization: `Bearer ${await getToken()}` }, signal: ctrl.signal });
+        if (!res.ok || !res.body) throw new Error(String(res.status));
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buf = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const events = (buf += value).split("\n\n");
+          buf = events.pop()!;
+          for (const ev of events) {
+            if (!ev.startsWith("data: ")) continue; // ": ping" keep-alives
+            const payload = JSON.parse(ev.slice(6));
+            setNotifications(prev => [...prev, { ...payload, id: Date.now() + Math.random() }]);
+            if (payload.kind === "notify") fetchBookings();
+          }
+        }
+      } catch { /* aborted or network drop */ }
+      if (!ctrl.signal.aborted) retry = setTimeout(connect, 5000);
     };
-
-    const handleMessage = (topic: string, msg: Buffer) => {
-      const payload = JSON.parse(msg.toString());
-      setNotifications(prev => [...prev, { ...payload, id: Date.now() }]);
-      if (topic.includes("notify")) fetchBookings();
-    };
-
-    client.on("connect", handleConnect);
-    client.on("message", handleMessage);
-    
-    return () => {
-      client.off("connect", handleConnect);
-      client.off("message", handleMessage);
-      client.end();
-    };
-  }, [user, fetchBookings]);
+    connect();
+    return () => { ctrl.abort(); clearTimeout(retry); };
+  }, [user, getToken, fetchBookings]);
 
   const handleCancelInit = (booking: any) => {
     setCancelTarget(booking);

@@ -166,6 +166,18 @@ def test_ticket_qr_cannot_be_forged():
         assert ticket_qr.verify(fake) is None, fake
 
 
+def test_live_alerts_reach_only_their_owner():
+    import live_alerts
+    async def run():
+        mine, theirs = live_alerts.subscribe("u1"), live_alerts.subscribe("u2")
+        live_alerts.push_notification("u1", "notify", {"title": "CNF"})
+        assert mine.get_nowait() == {"kind": "notify", "title": "CNF"}
+        assert theirs.empty()
+        live_alerts.unsubscribe("u1", mine); live_alerts.unsubscribe("u2", theirs)
+        live_alerts.push_notification("u1", "notify", {})  # nobody listening: no error
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
