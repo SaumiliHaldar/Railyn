@@ -1,32 +1,31 @@
 import os
+import copy
+import html
+import asyncio
 import re
-import io
 import uuid
-import base64
 import requests
 import random
-import string
-import qrcode
 import zlib
-from PIL import Image
 from jose import jwt
 from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException, Depends, BackgroundTasks
-from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-import mqtt_engine, shared_mem, pricing
+import mqtt_engine, shared_mem, pricing, ticket_qr
 import razorpay
 from mailer import trigger_email
 from bson.objectid import ObjectId
+from bson.errors import InvalidId
+from pymongo.errors import DuplicateKeyError
 import logging
 import redis.asyncio as aioredis
 import json
@@ -49,6 +48,17 @@ RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET")
 rzp_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
 DB_NAME = "railyn"
+COACH_PREFIX = {"1AC": "H", "2AC": "A", "3AC": "B", "Sleeper": "S", "General": "GS"}
+# Berth by seat position within a bay (index = seat % bay size).
+BERTHS_8 = ["SU", "LB", "MB", "UB", "LB", "MB", "UB", "SL"]  # Sleeper / 3AC / General
+BERTHS_6 = ["SU", "LB", "UB", "LB", "UB", "SL"]              # 2AC
+
+def new_pnr() -> str:
+    return f"{random.randrange(10**10):010d}"
+
+def wl_baseline(train_number: str, cls: str) -> int:
+    """Deterministic 0-120 waitlist offset (weighted low) so WL numbers look realistic."""
+    return int((random.Random(f"{train_number}-{cls}").random() ** 1.5) * 120)
 client = None
 JWKS_CACHE = None
 
@@ -63,10 +73,6 @@ def get_jwks():
 security = HTTPBearer()
 
 def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    if not CLERK_SECRET_KEY:
-        # If no clerk key is set, bypass auth for local development
-        return {"sub": "local_dev_user"}
-        
     token = credentials.credentials
     try:
         jwks = get_jwks()
@@ -77,6 +83,27 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
         raise HTTPException(status_code=401, detail=f"Invalid token: {str(e)}")
 
 security_optional = HTTPBearer(auto_error=False)
+
+ADMIN_USER_IDS = {u.strip() for u in os.getenv("ADMIN_USER_IDS", "").split(",") if u.strip()}
+
+def oid(value: str) -> ObjectId:
+    """Malformed id -> clean 404 instead of a 500."""
+    try:
+        return ObjectId(value)
+    except (InvalidId, TypeError):
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+def clerk_primary_email(user_id: str) -> Optional[str]:
+    """The account's real email from Clerk, so tickets never go to an address the client typed."""
+    try:
+        res = requests.get(f"https://api.clerk.com/v1/users/{user_id}",
+                           headers={"Authorization": f"Bearer {CLERK_SECRET_KEY}"}, timeout=5)
+        if res.status_code != 200:
+            return None
+        u = res.json()
+        return next((e["email_address"] for e in u.get("email_addresses", []) if e["id"] == u.get("primary_email_address_id")), None)
+    except requests.RequestException:
+        return None
 
 def verify_token_optional(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional)):
     try:
@@ -91,26 +118,32 @@ async def create_indexes(db):
     await db.schedules.create_index([("train_number", 1), ("station_code", 1), ("id", 1)])
     
     # 2. Trains Index (Crucial for train metadata lookup in joins)
-    try:
-        await db.trains.create_index("number", unique=True)
-    except Exception as e:
-        logger.warning(f"Non-fatal error creating trains index: {e}")
-        await db.trains.create_index("number")
+    await db.trains.create_index("number", unique=True)
     
     # 3. Bookings Indexes (Crucial for sub-millisecond PNR fetches and replay prevention)
-    try:
-        await db.bookings.create_index("pnr", unique=True)
-    except Exception as e:
-        logger.warning(f"Non-fatal error creating bookings pnr index: {e}")
-        await db.bookings.create_index("pnr")
-        
+    await db.bookings.create_index("pnr", unique=True)
     await db.bookings.create_index("user_id")
-    await db.bookings.create_index("razorpay_payment_id", sparse=True)
+    # One payment -> one booking, enforced by the DB (closes the check-then-insert race).
+    # Partial on string so bookings without a payment id (null) don't collide.
+    pay_idx = (await db.bookings.index_information()).get("razorpay_payment_id_1")
+    if pay_idx and not pay_idx.get("unique"):
+        await db.bookings.drop_index("razorpay_payment_id_1")  # legacy non-unique version
+    await db.bookings.create_index(
+        "razorpay_payment_id", unique=True,
+        partialFilterExpression={"razorpay_payment_id": {"$type": "string"}},
+    )
+
+    # 4. Users: one row per Clerk user (register_user upserts by user_id).
+    await db.users.create_index("user_id", unique=True)
     logger.info("Indexes created successfully!")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global client
+    # Fail closed: without these, login or payment checks would silently be skipped.
+    missing = [k for k in ("CLERK_SECRET_KEY", "RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "FRONTEND_ORIGINS") if not os.getenv(k)]
+    if missing:
+        raise RuntimeError(f"Missing required env vars: {', '.join(missing)}")
     logger.info("Connecting to MongoDB...")
     client = AsyncIOMotorClient(MONGO_URI)
     app.state.db = client[DB_NAME]
@@ -118,20 +151,10 @@ async def lifespan(app: FastAPI):
     # Programmatically initialize crucial query indexes for high performance search
     await create_indexes(app.state.db)
     
-    # Initialize Upstash Redis Connection with fail-fast validation
-    redis_url = os.getenv("REDIS_URL")
-    if not redis_url or not (redis_url.startswith("redis://") or redis_url.startswith("rediss://")):
-        logger.critical("REDIS_URL environment variable is missing or invalid. Upstash Redis is strictly required.")
-        raise RuntimeError("REDIS_URL environment variable is required to connect to Upstash Redis (e.g. rediss://...).")
-    
-    try:
-        logger.info("Connecting to Upstash Redis...")
-        app.state.redis = aioredis.from_url(redis_url, decode_responses=True)
-        await app.state.redis.ping()
-        logger.info("Successfully connected to Upstash Redis!")
-    except Exception as e:
-        logger.critical(f"Failed to connect to Upstash Redis: {e}")
-        raise RuntimeError(f"Could not connect to Upstash Redis: {e}")
+    # Upstash Redis is required: a missing/bad REDIS_URL or failed ping stops startup.
+    logger.info("Connecting to Upstash Redis...")
+    app.state.redis = aioredis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+    await app.state.redis.ping()
     
     # Initialize Shared Memory for seat inventory
     logger.info("Initializing Shared Memory Box...")
@@ -152,24 +175,16 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[o.strip() for o in os.getenv("FRONTEND_ORIGINS", "").split(",") if o.strip()],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled Exception: {exc}", exc_info=True)
-    return JSONResponse(
-        status_code=500,
-        content={"message": "An internal server error occurred. Our team has been notified."},
-    )
-
 # --- Models ---
 class Passenger(BaseModel):
-    name: str
-    age: int
+    name: str = Field(min_length=1, max_length=60)
+    age: int = Field(ge=1, le=120)
     gender: Optional[str] = "Male"
 
 class BookingRequest(BaseModel):
@@ -181,10 +196,8 @@ class BookingRequest(BaseModel):
     arrival: str
     travel_date: str
     class_type: str
-    passengers: List[Passenger]
+    passengers: List[Passenger] = Field(min_length=1, max_length=6)  # IR limit per booking
     user_name: Optional[str] = None
-    user_email: Optional[str] = None
-    total_fare: Optional[int] = 0
     razorpay_order_id: Optional[str] = None
     razorpay_payment_id: Optional[str] = None
     razorpay_signature: Optional[str] = None
@@ -222,17 +235,7 @@ class PaymentOrderRequest(BaseModel):
     amount: int # Amount in INR
     currency: str = "INR"
 
-class PaymentVerifyRequest(BaseModel):
-    razorpay_order_id: str
-    razorpay_payment_id: str
-    razorpay_signature: str
-
 # --- Routes ---
-
-@app.get("/")
-@limiter.limit("20/minute")
-async def root(request: Request):
-    return {"message": "Hello, User! Welcome to Railyn."}
 
 @app.get("/healthz")
 @limiter.limit("20/minute")
@@ -258,41 +261,39 @@ async def contact_support(request: Request, msg: ContactMessageRequest, backgrou
     # 2. Dispatch email to operational support mailbox in the background if RESEND_API_KEY is configured
     resend_api_key = os.getenv("RESEND_API_KEY")
     if resend_api_key:
-        try:
-            html_body = f"""
-            <h3>New Contact Message received on Railyn</h3>
-            <hr/>
-            <p><b>From Name:</b> {msg.name}</p>
-            <p><b>From Email:</b> {msg.email}</p>
-            <p><b>Subject:</b> {msg.subject}</p>
-            <p><b>Message:</b></p>
-            <p style="white-space: pre-wrap; background: #f8fafc; padding: 16px; border-radius: 8px; border: 1px solid #e2e8f0; font-family: monospace;">{msg.message}</p>
-            """
-            
-            def send_resend_email():
-                try:
-                    payload = {
-                        "from": "Railyn Support <onboarding@resend.dev>",
-                        "to": "haldar.saumili843@gmail.com",
-                        "subject": f"Railyn Support: {msg.subject}",
-                        "html": html_body
-                    }
-                    headers = {
-                        "Authorization": f"Bearer {resend_api_key}",
-                        "Content-Type": "application/json"
-                    }
-                    res = requests.post("https://api.resend.com/emails", json=payload, headers=headers, timeout=10)
-                    if res.status_code == 200:
-                        logger.info("Resend support email dispatched successfully!")
-                    else:
-                        logger.error(f"Resend email dispatch failed with code {res.status_code}: {res.text}")
-                except Exception as e:
-                    logger.error(f"Exception during Resend email dispatch: {e}")
-            
-            background_tasks.add_task(send_resend_email)
-        except Exception as e:
-            logger.error(f"Error scheduling support email: {e}")
-            
+        name, email, subject, message = (html.escape(str(x)) for x in (msg.name, msg.email, msg.subject, msg.message))
+        html_body = f"""
+        <h3>New Contact Message received on Railyn</h3>
+        <hr/>
+        <p><b>From Name:</b> {name}</p>
+        <p><b>From Email:</b> {email}</p>
+        <p><b>Subject:</b> {subject}</p>
+        <p><b>Message:</b></p>
+        <p style="white-space: pre-wrap; background: #f8fafc; padding: 16px; border-radius: 8px; border: 1px solid #e2e8f0; font-family: monospace;">{message}</p>
+        """
+        
+        def send_resend_email():
+            try:
+                payload = {
+                    "from": "Railyn Support <onboarding@resend.dev>",
+                    "to": "haldar.saumili843@gmail.com",
+                    "subject": f"Railyn Support: {msg.subject}",
+                    "html": html_body
+                }
+                headers = {
+                    "Authorization": f"Bearer {resend_api_key}",
+                    "Content-Type": "application/json"
+                }
+                res = requests.post("https://api.resend.com/emails", json=payload, headers=headers, timeout=10)
+                if res.status_code == 200:
+                    logger.info("Resend support email dispatched successfully!")
+                else:
+                    logger.error(f"Resend email dispatch failed with code {res.status_code}: {res.text}")
+            except Exception as e:
+                logger.error(f"Exception during Resend email dispatch: {e}")
+        
+        background_tasks.add_task(send_resend_email)
+
     return {"status": "success", "message": "Your message has been registered. Operational support has been notified."}
 
 @app.get("/stn_search")
@@ -393,10 +394,7 @@ async def train_search(request: Request, from_stn: str, to_stn: str):
             count = shared_mem.get_seats(t_num, cls)
             if count is not None:
                 if count <= 0:
-                    # Deterministic random baseline for waitlist to look realistic (0 to 120, weighted towards lower end)
-                    rng = random.Random(f"{t_num}-{cls}")
-                    baseline = int((rng.random() ** 1.5) * 120)
-                    count = -baseline
+                    count = -wl_baseline(t_num, cls)
                 real_inv[cls] = count
         if real_inv:
             t["seat_inventory"] = real_inv
@@ -452,36 +450,24 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
     t_type = train.get("type", "Express")
     recalculated_fare = sum(pricing.FareEngine.calculate_fare(dist, booking.class_type, t_type, p.age)["total"] for p in booking.passengers)
     
-    if RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET and booking.razorpay_payment_id:
-        try:
-            # Cryptographically verify the signature
-            if booking.razorpay_order_id and booking.razorpay_signature:
-                params_dict = {
-                    'razorpay_order_id': booking.razorpay_order_id,
-                    'razorpay_payment_id': booking.razorpay_payment_id,
-                    'razorpay_signature': booking.razorpay_signature
-                }
-                rzp_client.utility.verify_payment_signature(params_dict)
-            else:
-                raise HTTPException(status_code=400, detail="Missing payment signature or order ID")
-
-            payment = rzp_client.payment.fetch(booking.razorpay_payment_id)
-            if payment['status'] not in ['captured', 'authorized']:
-                 raise HTTPException(status_code=400, detail="Payment not captured")
-            
-            # Verify amount (Razorpay amount is in paisa)
-            if int(payment['amount']) < recalculated_fare * 100:
-                raise HTTPException(status_code=400, detail="Payment amount mismatch")
-                
-            # Check if this payment ID has already been used (Simple replay protection)
-            existing_booking = await db.bookings.find_one({"razorpay_payment_id": booking.razorpay_payment_id})
-            if existing_booking:
-                raise HTTPException(status_code=400, detail="Payment already used for another booking")
-        except Exception as e:
-            if isinstance(e, HTTPException): raise e
-            raise HTTPException(status_code=400, detail=f"Payment verification failed: {str(e)}")
-    elif not booking.razorpay_payment_id and RAZORPAY_KEY_ID:
-        raise HTTPException(status_code=400, detail="Missing payment ID")
+    if not (booking.razorpay_order_id and booking.razorpay_payment_id and booking.razorpay_signature):
+        raise HTTPException(status_code=400, detail="Missing payment details")
+    try:
+        rzp_client.utility.verify_payment_signature({
+            'razorpay_order_id': booking.razorpay_order_id,
+            'razorpay_payment_id': booking.razorpay_payment_id,
+            'razorpay_signature': booking.razorpay_signature,
+        })
+        payment = rzp_client.payment.fetch(booking.razorpay_payment_id)
+    except Exception as e:  # bad signature or Razorpay API error
+        raise HTTPException(status_code=400, detail=f"Payment verification failed: {e}")
+    if payment['status'] not in ['captured', 'authorized']:
+        raise HTTPException(status_code=400, detail="Payment not captured")
+    if int(payment['amount']) < recalculated_fare * 100:  # Razorpay amounts are in paisa
+        raise HTTPException(status_code=400, detail="Payment amount mismatch")
+    # Early replay check so seats aren't reserved for nothing (the unique index is the real guard).
+    if await db.bookings.find_one({"razorpay_payment_id": booking.razorpay_payment_id}):
+        raise HTTPException(status_code=400, detail="Payment already used for another booking")
 
     # 3. Handle Seat Inventory Atomically
     seat_inv = train.get("seat_inventory", {})
@@ -489,6 +475,7 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
         raise HTTPException(status_code=400, detail="Invalid class type")
         
     num_passengers = len(booking.passengers)
+    account_email = await asyncio.to_thread(clerk_primary_email, user_id)
     status = "CNF"
     wl_position = 0
     assigned_passengers = []
@@ -509,8 +496,7 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
         )
         
         # Assign seats for each passenger with CORRECT COACH PREFIX
-        prefix_map = {"1AC": "H", "2AC": "A", "3AC": "B", "Sleeper": "S", "General": "GS"}
-        coach_prefix = prefix_map.get(booking.class_type, "S")
+        coach_prefix = COACH_PREFIX.get(booking.class_type, "S")
         coach_num = random.randint(1, 3) if booking.class_type in ["Sleeper", "3AC"] else 1
         coach = f"{coach_prefix}{coach_num}"
         
@@ -532,9 +518,7 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
             "class_type": booking.class_type,
             "status": "WL"
         })
-        rng = random.Random(f"{booking.train_number}-{booking.class_type}")
-        baseline = int((rng.random() ** 1.5) * 120)
-        wl_position = wl_count + baseline + 1
+        wl_position = wl_count + wl_baseline(booking.train_number, booking.class_type) + 1
         for p in booking.passengers:
             assigned_passengers.append({
                 "name": p.name,
@@ -545,15 +529,14 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
                 "status": "WL"
             })
 
-    # Generate 10-digit PNR
-    pnr = "".join([str(random.randint(0, 9)) for _ in range(10)])
+    pnr = new_pnr()
 
     # Create booking record with tx_id for crash recovery mapping
     booking_record = {
         "tx_id": tx_id,
         "user_id": user_id,
         "user_name": booking.user_name or "Unknown User",
-        "user_email": booking.user_email or "Unknown Email",
+        "user_email": account_email,
         "pnr": pnr,
         "train_number": booking.train_number,
         "train_name": booking.train_name,
@@ -573,33 +556,39 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
         "created_at": datetime.now()
     }
     
-    result = await db.bookings.insert_one(booking_record)
+    try:
+        result = await db.bookings.insert_one(booking_record)
+    except DuplicateKeyError:
+        # Same payment submitted twice at once: the unique index stopped the 2nd ticket. Give its seats back.
+        if success:
+            remaining = shared_mem.update_seats(booking.train_number, booking.class_type, num_passengers)
+            await db.trains.update_one({"number": booking.train_number}, {"$set": {f"seat_inventory.{booking.class_type}": remaining}})
+            shared_mem.wal_log.info(f"WAL [ROLLBACK]: tx_id={tx_id}")
+        raise HTTPException(status_code=409, detail="Payment already used for another booking")
     
     # Write WAL commit log if the seat reservation succeeded
     if success:
         shared_mem.wal_log.info(f"WAL [COMMIT]: tx_id={tx_id}")
     
     # Trigger Non-blocking Booking Confirmation Email + PDF ERS Attachment via BackgroundTasks
-    background_tasks.add_task(trigger_email, "BOOKING", booking.user_email or "passenger@railyn.co", {
-        "user_name": booking.user_name or "Valued Passenger",
-        "pnr": pnr,
-        "train_number": booking.train_number,
-        "train_name": booking.train_name,
-        "from_stn": booking.from_stn,
-        "to_stn": booking.to_stn,
-        "departure": booking.departure,
-        "arrival": booking.arrival,
-        "travel_date": booking.travel_date,
-        "class_type": booking.class_type,
-        "status": status,
-        "wl_position": wl_position if status == "WL" else 0,
-        "total_fare": recalculated_fare,
-        "razorpay_payment_id": booking.razorpay_payment_id,
-        "passengers": [
-            {"name": p["name"], "age": p["age"], "gender": p.get("gender", "Male"), "coach": p.get("coach"), "seat": p.get("seat"), "status": p.get("status")}
-            for p in assigned_passengers
-        ]
-    })
+    if account_email:
+        background_tasks.add_task(trigger_email, "BOOKING", account_email, {
+            "user_name": booking.user_name or "Valued Passenger",
+            "pnr": pnr,
+            "train_number": booking.train_number,
+            "train_name": booking.train_name,
+            "from_stn": booking.from_stn,
+            "to_stn": booking.to_stn,
+            "departure": booking.departure,
+            "arrival": booking.arrival,
+            "travel_date": booking.travel_date,
+            "class_type": booking.class_type,
+            "status": status,
+            "wl_position": wl_position if status == "WL" else 0,
+            "total_fare": recalculated_fare,
+            "razorpay_payment_id": booking.razorpay_payment_id,
+            "passengers": assigned_passengers,
+        })
 
     return {
         "booking_id": str(result.inserted_id),
@@ -607,11 +596,6 @@ async def book_ticket(request: Request, booking: BookingRequest, background_task
             **booking_record,
             "_id": str(result.inserted_id)
         },
-        "pnr": pnr,
-        "passengers": assigned_passengers,
-        "status": status,
-        "wl_position": wl_position if status == "WL" else None,
-        "total_fare": recalculated_fare,
         "message": "Booking successful" if status == "CNF" else "Added to Waitlist"
     }
 
@@ -660,7 +644,7 @@ async def save_passenger(request: Request, passenger: SavedPassengerRequest, use
     if not clean_name:
         raise HTTPException(status_code=400, detail="Passenger name cannot be empty")
     
-    # Pull existing passenger with the same name (case-insensitive search inside the array is a bit tricky, but an exact name match is solid. Let's do a case-insensitive pull using exact regex match if possible, or simple case-sensitive pull. A case-sensitive pull on clean_name is safe and standard).
+    # Replace any saved passenger with the same name.
     await db.users.update_one(
         {"user_id": user_id},
         {"$pull": {"saved_passengers": {"name": clean_name}}}
@@ -746,29 +730,12 @@ async def create_payment_order(request: Request, order_req: PaymentOrderRequest,
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Razorpay Order Error: {str(e)}")
 
-@app.post("/payment_verify")
-@limiter.limit("10/minute")
-async def verify_payment(request: Request, verify_req: PaymentVerifyRequest, user_token: dict = Depends(verify_token)):
-    """
-    Step 2: Verify Razorpay Signature
-    """
-    try:
-        params_dict = {
-            'razorpay_order_id': verify_req.razorpay_order_id,
-            'razorpay_payment_id': verify_req.razorpay_payment_id,
-            'razorpay_signature': verify_req.razorpay_signature
-        }
-        rzp_client.utility.verify_payment_signature(params_dict)
-        return {"status": "success", "message": "Payment verified successfully"}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail="Invalid payment signature")
-
 @app.post("/cancel_tkt")
 @limiter.limit("5/minute")
 async def cancel_ticket(request: Request, cancel_req: CancelRequest, background_tasks: BackgroundTasks, user_token: dict = Depends(verify_token)):
     db = request.app.state.db
     
-    booking = await db.bookings.find_one({"_id": ObjectId(cancel_req.booking_id), "user_id": user_token.get("sub")})
+    booking = await db.bookings.find_one({"_id": oid(cancel_req.booking_id), "user_id": user_token.get("sub")})
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
         
@@ -778,6 +745,7 @@ async def cancel_ticket(request: Request, cancel_req: CancelRequest, background_
     # Determine who to cancel
     pax_to_cancel = cancel_req.passenger_names
     current_passengers = booking.get("passengers", [])
+    original_passengers = copy.deepcopy(current_passengers)
     
     # If no specific names, cancel ALL currently active passengers
     if not pax_to_cancel:
@@ -799,10 +767,14 @@ async def cancel_ticket(request: Request, cancel_req: CancelRequest, background_
     final_status = "CANCELLED" if all_cancelled else booking["status"]
 
     # Update Database
-    await db.bookings.update_one(
-        {"_id": ObjectId(cancel_req.booking_id)}, 
+    # Compare-and-set: a double click / parallel cancel finds the passengers already changed and stops,
+    # so seats are released exactly once.
+    updated = await db.bookings.update_one(
+        {"_id": booking["_id"], "status": booking["status"], "passengers": original_passengers},
         {"$set": {"status": final_status, "passengers": new_pax_list}}
     )
+    if updated.modified_count == 0:
+        raise HTTPException(status_code=409, detail="Booking was just changed. Refresh and try again.")
     
     # Release seats ONLY if the original booking was CNF (actually occupied a seat)
     if booking["status"] == "CNF" and num_cancelled_now > 0:
@@ -839,14 +811,16 @@ async def cancel_ticket(request: Request, cancel_req: CancelRequest, background_
         "original_fare": original_fare,
         "cancellation_fee": cancellation_fee,
         "refund_amount": refund_amount,
-        "razorpay_payment_id": booking.get("razorpay_payment_id", "Wallet Checkout")
+        "razorpay_payment_id": booking.get("razorpay_payment_id") or booking.get("original_payment_id") or "Wallet Checkout"
     })
 
     return {"message": f"Successfully cancelled {num_cancelled_now} passenger(s)."}
 
 @app.post("/simulate/delay")
 @limiter.limit("5/minute")
-async def simulate_delay(request: Request, delay_req: DelayRequest, background_tasks: BackgroundTasks):
+async def simulate_delay(request: Request, delay_req: DelayRequest, background_tasks: BackgroundTasks, user_token: dict = Depends(verify_token)):
+    if user_token.get("sub") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Admins only")
     db = request.app.state.db
     delay_event = {
         "train_number": delay_req.train_number,
@@ -862,7 +836,7 @@ async def swap_ticket(request: Request, swap_req: SwapRequest, background_tasks:
     db = request.app.state.db
     user_id = user_token.get("sub")
     
-    old_booking = await db.bookings.find_one({"_id": ObjectId(swap_req.old_booking_id), "user_id": user_id})
+    old_booking = await db.bookings.find_one({"_id": oid(swap_req.old_booking_id), "user_id": user_id})
     if not old_booking:
         raise HTTPException(status_code=404, detail="Booking not found")
         
@@ -878,25 +852,30 @@ async def swap_ticket(request: Request, swap_req: SwapRequest, background_tasks:
     if num_pax == 0:
         raise HTTPException(status_code=400, detail="No active passengers to swap")
 
-    # Verify seats in new train
-    available = shared_mem.get_seats(swap_req.new_train_number, old_booking["class_type"])
-    if available < num_pax:
+    # Claim the old booking exactly once (a second, parallel swap matches nothing and stops).
+    claimed = await db.bookings.update_one(
+        {"_id": old_booking["_id"], "status": old_booking["status"], "passengers": old_booking["passengers"]},
+        {"$set": {"status": "CANCELLED_SWAPPED"}}
+    )
+    if claimed.modified_count == 0:
+        raise HTTPException(status_code=409, detail="Booking was just changed. Refresh and try again.")
+
+    # Check-and-take new seats in one locked step (same as /book_tkt), undo the claim if full.
+    ok, new_new_count = shared_mem.reserve_seats_atomic(swap_req.new_train_number, old_booking["class_type"], num_pax)
+    if not ok:
+        await db.bookings.update_one({"_id": old_booking["_id"]}, {"$set": {"status": old_booking["status"]}})
         raise HTTPException(status_code=400, detail="Not enough seats in new train")
 
-    # Cancel old
-    await db.bookings.update_one({"_id": ObjectId(swap_req.old_booking_id)}, {"$set": {"status": "CANCELLED_SWAPPED"}})
     if old_booking["status"] == "CNF":
         new_old_count = shared_mem.update_seats(old_booking["train_number"], old_booking["class_type"], num_pax)
         await db.trains.update_one({"number": old_booking["train_number"]}, {"$set": {f"seat_inventory.{old_booking['class_type']}": new_old_count}})
-        
-    # Book new train
-    new_new_count = shared_mem.update_seats(swap_req.new_train_number, old_booking["class_type"], -num_pax)
+
+    # Sync new train's count
     await db.trains.update_one({"number": swap_req.new_train_number}, {"$set": {f"seat_inventory.{old_booking['class_type']}": new_new_count}})
     
     # Create new booking record (copying passengers)
     new_passengers = []
-    prefix_map = {"1AC": "H", "2AC": "A", "3AC": "B", "Sleeper": "S", "General": "GS"}
-    coach_prefix = prefix_map.get(old_booking["class_type"], "S")
+    coach_prefix = COACH_PREFIX.get(old_booking["class_type"], "S")
     coach = f"{coach_prefix}{random.randint(1, 3)}"
     start_seat = random.randint(1, 40)
 
@@ -918,11 +897,13 @@ async def swap_ticket(request: Request, swap_req: SwapRequest, background_tasks:
         "train_name": new_train["name"],
         "status": "CNF",
         "passengers": new_passengers,
-        "pnr": "".join([str(random.randint(0, 9)) for _ in range(10)]),
+        "pnr": new_pnr(),
         "created_at": datetime.now(),
         "swapped_from": str(old_booking["_id"])
     }
     del new_booking["_id"] # Ensure it's not present
+    # The payment stays on the original booking (unique index); the swap only references it.
+    new_booking["original_payment_id"] = new_booking.pop("razorpay_payment_id", None)
     
     res = await db.bookings.insert_one(new_booking)
     
@@ -947,62 +928,38 @@ async def swap_ticket(request: Request, swap_req: SwapRequest, background_tasks:
 
     return {"message": "Successfully swapped train!", "new_booking_id": str(res.inserted_id)}
 
-# ─── QR Code Generator ────────────────────────────────────────────────────────
+# ─── Ticket QR (signed) ───────────────────────────────────────────────────────
+
+class QrVerifyRequest(BaseModel):
+    data: str = Field(max_length=1000)
 
 @app.get("/qr/{pnr}")
-async def generate_qr(
-    pnr: str,
-    name: Optional[str] = None,
-    age: Optional[str] = None,
-    train_name: Optional[str] = None,
-    train_no: Optional[str] = None,
-    from_stn: Optional[str] = None,
-    to_stn: Optional[str] = None,
-    date: Optional[str] = None,
-    class_type: Optional[str] = None,
-    coach: Optional[str] = None,
-    seat: Optional[str] = None,
-    pax_count: Optional[str] = None,
-):
-    """
-    Generates a unique QR code per booking.
-    Encodes all real ticket details — exactly what IRCTC & airline QR codes do.
-    No URLs. Just structured booking data for offline verification.
-    """
-    # Compact but comprehensive format (similar to real e-tickets)
-    pax_display = f"{name or 'N/A'}"
-    if pax_count and int(pax_count) > 1:
-        pax_display += f" + {int(pax_count)-1} others"
+@limiter.limit("30/minute")
+async def generate_qr(request: Request, pnr: str, user_token: dict = Depends(verify_token)):
+    """QR built from the stored booking (never from client input) and signed, so it can't be forged."""
+    b = await request.app.state.db.bookings.find_one({"pnr": pnr, "user_id": user_token.get("sub")})
+    if not b:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    pax = b.get("passengers") or [{}]
+    payload = ticket_qr.build(pnr, pax[0].get("name"), len(pax), b.get("train_number"), b.get("from_stn"),
+                              b.get("to_stn"), b.get("travel_date"), b.get("class_type"), pax[0].get("coach"), pax[0].get("seat"))
+    return {"qr_data": ticket_qr.png_data_url(payload)}
 
-    qr_payload = (
-        f"RAILYN|PNR:{pnr}|"
-        f"PSGR:{pax_display}|"
-        f"AGE:{age or 'N/A'}|"
-        f"TRAIN:{train_no or 'N/A'}|"
-        f"FROM:{from_stn or 'N/A'}|"
-        f"TO:{to_stn or 'N/A'}|"
-        f"DATE:{date or 'N/A'}|"
-        f"CLS:{class_type or 'N/A'}|"
-        f"SEAT:{coach or 'N/A'}-{seat or 'N/A'}"
-    )
-
-    qr = qrcode.QRCode(
-        version=None,                                # Auto-fit
-        error_correction=qrcode.constants.ERROR_CORRECT_H, # High error correction for easier scanning
-        box_size=10,                                 # Larger boxes for better resolution
-        border=4,                                    # Standard white quiet zone
-    )
-    qr.add_data(qr_payload)
-    qr.make(fit=True)
-
-    img = qr.make_image(fill_color="black", back_color="white")
-
-    buffer = io.BytesIO()
-    img.save(buffer, format="PNG")
-    buffer.seek(0)
-
-    b64 = base64.b64encode(buffer.read()).decode("utf-8")
-    return {"qr_data": f"data:image/png;base64,{b64}"}
+@app.post("/verify_qr")
+@limiter.limit("30/minute")
+async def verify_qr(request: Request, req: QrVerifyRequest):
+    """For a scanner: is this QR genuine, and is the ticket still valid right now?"""
+    pnr = ticket_qr.verify(req.data)
+    if not pnr:
+        return {"valid": False, "reason": "Not issued by Railyn (signature mismatch)"}
+    b = await request.app.state.db.bookings.find_one({"pnr": pnr}, {"_id": 0, "status": 1, "train_number": 1, "travel_date": 1, "passengers": 1})
+    if not b:
+        return {"valid": False, "reason": "Booking no longer exists"}
+    active = [p for p in b.get("passengers", []) if p.get("status") != "CAN"]
+    status = b.get("status")
+    ok = bool(active) and not str(status).startswith("CANCELLED")
+    return {"valid": ok, "reason": None if ok else "Ticket cancelled", "pnr": pnr, "status": status,
+            "train_number": b.get("train_number"), "travel_date": b.get("travel_date"), "active_passengers": len(active)}
 
 
 # ─── PNR Search ───────────────────────────────────────────────────────────────
@@ -1093,18 +1050,13 @@ async def get_train_chart(request: Request, train_id: str, date: Optional[str] =
         if count <= 0:
             continue
             
-        prefix = "S" if cls == "Sleeper" else "B" if cls == "3AC" else "A" if cls == "2AC" else "H" if cls == "1AC" else "GS"
+        prefix = COACH_PREFIX.get(cls, "GS")
         num_coaches = 3 if cls in ["Sleeper", "3AC"] else 1
         
         for i in range(1, num_coaches + 1):
             coach_id = f"{prefix}{i}"
             
-            if cls in ["Sleeper", "3AC", "General"]:
-                max_seats = 72
-            elif cls == "2AC":
-                max_seats = 48
-            else: # 1AC
-                max_seats = 24
+            max_seats = {"2AC": 48, "1AC": 24}.get(cls, 72)
             
             # Simulated inventory per coach (for seats not explicitly booked)
             coach_inv = min(max_seats, count // num_coaches)
@@ -1123,20 +1075,10 @@ async def get_train_chart(request: Request, train_id: str, date: Optional[str] =
                     is_occupied = (seed % 100) > (coach_inv / max_seats * 100 + 5)
 
                 # IRCTC Layout logic for 8-seat or 6-seat compartments
-                berth_type = "LB"
-                if cls in ["Sleeper", "3AC", "General"]:
-                    if s % 8 in [1, 4]: berth_type = "LB"
-                    elif s % 8 in [2, 5]: berth_type = "MB"
-                    elif s % 8 in [3, 6]: berth_type = "UB"
-                    elif s % 8 == 7: berth_type = "SL"
-                    elif s % 8 == 0: berth_type = "SU"
-                elif cls == "2AC":
-                    if s % 6 in [1, 3]: berth_type = "LB"
-                    elif s % 6 in [2, 4]: berth_type = "UB"
-                    elif s % 6 == 5: berth_type = "SL"
-                    elif s % 6 == 0: berth_type = "SU"
-                else: # 1AC
-                    berth_type = "LB" if s % 2 == 1 else "UB"
+                if cls == "1AC":
+                    berth_type = "LB" if s % 2 else "UB"
+                else:
+                    berth_type = BERTHS_6[s % 6] if cls == "2AC" else BERTHS_8[s % 8]
 
                 seats.append({
                     "num": s,

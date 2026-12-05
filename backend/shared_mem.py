@@ -73,9 +73,9 @@ def update_seats(train_number, class_type, delta):
     idx = _train_to_idx[train_number]
     cls_idx = CLASSES.index(class_type)
     
-    # Atomic-ish update
-    _inventory_array[idx, cls_idx] += delta
-    return int(_inventory_array[idx, cls_idx])
+    with _shm_lock:  # same lock as reserve_seats_atomic, so a release can't interleave with a reserve
+        _inventory_array[idx, cls_idx] += delta
+        return int(_inventory_array[idx, cls_idx])
 
 
 def cleanup():

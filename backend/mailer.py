@@ -147,46 +147,13 @@ def generate_qr_base64(
     without importing app.py (prevents circular imports and heavy dependency issues).
     Optimized to box_size=4 to reduce base64 footprint by over 80% for lightning fast uploads.
     """
-    import qrcode
-    import time
-    
+    import ticket_qr
+
     start_time = time.time()
-    
-    pax_display = f"{name or 'N/A'}"
-    if pax_count and int(pax_count) > 1:
-        pax_display += f" + {int(pax_count)-1} others"
-
-    qr_payload = (
-        f"RAILYN|PNR:{pnr}|"
-        f"PSGR:{pax_display}|"
-        f"AGE:{age or 'N/A'}|"
-        f"TRAIN:{train_no or 'N/A'}|"
-        f"FROM:{from_stn or 'N/A'}|"
-        f"TO:{to_stn or 'N/A'}|"
-        f"DATE:{date or 'N/A'}|"
-        f"CLS:{class_type or 'N/A'}|"
-        f"SEAT:{coach or 'N/A'}-{seat or 'N/A'}"
-    )
-
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_H,
-        box_size=4,
-        border=4,
-    )
-    qr.add_data(qr_payload)
-    qr.make(fit=True)
-
-    img = qr.make_image(fill_color="black", back_color="white")
-
-    buffer = io.BytesIO()
-    img.save(buffer, format="PNG")
-    buffer.seek(0)
-
-    b64 = base64.b64encode(buffer.read()).decode("utf-8")
-    elapsed = time.time() - start_time
-    logger.info(f"Generated QR code locally in {elapsed:.3f}s. Size of Base64: {len(b64)/1024.0:.2f} KB")
-    return f"data:image/png;base64,{b64}"
+    payload = ticket_qr.build(pnr, name, int(pax_count or 1), train_no, from_stn, to_stn, date, class_type, coach, seat)
+    url = ticket_qr.png_data_url(payload, box_size=4)  # small box keeps the email light
+    logger.info(f"Generated signed QR in {time.time() - start_time:.3f}s")
+    return url
 
 
 async def trigger_email(email_type: str, email: str, data: dict):
