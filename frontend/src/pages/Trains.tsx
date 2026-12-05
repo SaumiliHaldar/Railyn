@@ -432,7 +432,9 @@ const Trains = () => {
   const handleBookingSuccess = (data: any) => {
     setBookingSuccess(data.booking);
     setShowPaymentModal(false);
-    showToast("Payment verified and booking confirmed successfully!", "success");
+    showToast(data.booking?.status === "CNF"
+      ? "Payment verified and booking confirmed successfully!"
+      : `Payment verified. You're on the waitlist (${data.booking?.status}).`, "success");
 
     if (data.booking?.status === "CNF" && selectedTrain && selectedClass) {
       const numPax = passengers.length;
@@ -450,10 +452,6 @@ const Trains = () => {
         return t;
       }));
     }
-
-    setTimeout(() => {
-      navigate("/dashboard");
-    }, 4500);
   };
 
   const checkTrainTypeMatch = (trainType: string, filterType: string): boolean => {
