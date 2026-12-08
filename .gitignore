@@ -217,5 +217,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# manually added
+#------- manually added -------
+# 1. Ignore data repository folder
 data_repo/
+
+# 2. Ignore brag skill video folder
+/brag-output*/

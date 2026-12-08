@@ -73,8 +73,12 @@ const Home = () => {
   const [routeInfoMap, setRouteInfoMap] = useState<Record<string, { type: string; minFare: number; duration: string }>>({});
 
   useEffect(() => {
+    // Once per tab session: 8 searches per visit would eat the user's /trn_search rate limit.
+    const cached = sessionStorage.getItem("routeInfo");
+    if (cached) { setRouteInfoMap(JSON.parse(cached)); return; }
     const fetchRouteData = async () => {
       const updatedMap: Record<string, { type: string; minFare: number; duration: string }> = {};
+      let allLive = true;
       
       await Promise.all(
         POPULAR_ROUTES.map(async (route) => {
@@ -108,6 +112,7 @@ const Home = () => {
           } catch {
             // Silently fall through to use fallback data
           }
+          allLive = false;
           updatedMap[route.id] = {
             type: route.fallbackType,
             minFare: route.fallbackFare,
@@ -117,6 +122,7 @@ const Home = () => {
       );
       
       setRouteInfoMap(updatedMap);
+      if (allLive) sessionStorage.setItem("routeInfo", JSON.stringify(updatedMap)); // don't pin fallbacks
     };
     
     fetchRouteData();
