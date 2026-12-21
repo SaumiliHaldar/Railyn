@@ -14,15 +14,15 @@ import numpy as np
 import shared_mem
 
 
-def _fresh_inventory(seats):
+def _seats(seats):
     shared_mem._train_to_idx = {"T1": 0}
     shared_mem._inventory_array = np.zeros((1, shared_mem.NUM_CLASSES), dtype=np.int32)
     shared_mem._inventory_array[0, shared_mem.CLASSES.index("Sleeper")] = seats
 
 
-def test_seats_never_oversold_under_concurrency():
+def test_no_oversell():
     # 10 seats, 50 people booking at the same instant -> exactly 10 tickets, never below zero.
-    _fresh_inventory(10)
+    _seats(10)
     wins = []
     def book():
         ok, _ = shared_mem.reserve_seats_atomic("T1", "Sleeper", 1)
@@ -35,20 +35,20 @@ def test_seats_never_oversold_under_concurrency():
     assert shared_mem.get_seats("T1", "Sleeper") == 0
 
 
-def test_group_booking_is_all_or_nothing():
-    _fresh_inventory(3)
+def test_group_all_or_none():
+    _seats(3)
     ok, left = shared_mem.reserve_seats_atomic("T1", "Sleeper", 4)  # 4 people, 3 seats -> waitlist, keep the 3
     assert not ok and left == 3
     assert shared_mem.reserve_seats_atomic("T1", "Unknown", 1) == (False, 0)
 
 
-def test_cancel_gives_seats_back():
-    _fresh_inventory(5)
+def test_cancel_frees_seats():
+    _seats(5)
     shared_mem.reserve_seats_atomic("T1", "Sleeper", 2)
     assert shared_mem.update_seats("T1", "Sleeper", 2) == 5
 
 
-def test_payment_signature_rejects_tampering():
+def test_payment_tamper():
     # Same check /book_tkt runs: HMAC-SHA256(order_id|payment_id, key_secret) must match.
     import razorpay
     secret = "test_secret"
@@ -65,7 +65,7 @@ def test_payment_signature_rejects_tampering():
         raise AssertionError(f"tampered payment accepted: {tampered}")
 
 
-def test_one_payment_one_booking():
+def test_no_double_booking():
     from dotenv import load_dotenv
     load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
     if not os.getenv("MONGO_URI"):
@@ -101,7 +101,7 @@ def test_one_payment_one_booking():
     asyncio.run(run())
 
 
-def test_booking_input_limits():
+def test_input_limits():
     from pydantic import ValidationError
     from app import BookingRequest
     base = dict(train_number="1", train_name="X", from_stn="A", to_stn="B", departure="00:00",
@@ -116,7 +116,7 @@ def test_booking_input_limits():
         raise AssertionError(f"accepted bad passengers: {bad}")
 
 
-def test_bad_booking_id_is_404_not_500():
+def test_bad_id_404():
     from fastapi import HTTPException
     from app import oid
     try:
@@ -127,7 +127,7 @@ def test_bad_booking_id_is_404_not_500():
         raise AssertionError("malformed id accepted")
 
 
-def test_double_cancel_applies_once():
+def test_double_cancel():
     # The cancel/swap pattern: update only if passengers are unchanged. Two parallel clicks -> one wins.
     from dotenv import load_dotenv
     load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -154,7 +154,7 @@ def test_double_cancel_applies_once():
     asyncio.run(run())
 
 
-def test_ticket_qr_cannot_be_forged():
+def test_fake_qr():
     os.environ.setdefault("CLERK_SECRET_KEY", "test")
     import ticket_qr
     real = ticket_qr.build("1234567890", "Asha", 2, "12345", "NDLS", "KGP", "2099-01-01", "Sleeper", "S1", 12)
@@ -166,7 +166,7 @@ def test_ticket_qr_cannot_be_forged():
         assert ticket_qr.verify(fake) is None, fake
 
 
-def test_live_alerts_reach_only_their_owner():
+def test_private_alerts():
     import live_alerts
     async def run():
         mine, theirs = live_alerts.subscribe("u1"), live_alerts.subscribe("u2")
